@@ -1,0 +1,11 @@
+# Secrets — never commit credentials
+secrets.yaml
+
+# ESPHome build artifacts
+.esphome/
+
+# Editor / OS junk
+*.bak
+.openclaude/
+.DS_Store
+Thumbs.db

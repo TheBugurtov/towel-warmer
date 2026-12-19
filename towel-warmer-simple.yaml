@@ -1,0 +1,404 @@
+logger:
+  baud_rate: 115200
+  level: WARN
+
+esphome:
+  name: towel-warmer
+  friendly_name: Полотенцесушитель
+  on_boot:
+    priority: -100
+    then:
+      # Всегда начинаем загрузку с выключенного SSR.
+      - output.set_level:
+          id: ssr_pwm
+          level: 0%
+      - switch.template.publish:
+          id: heater_power
+          state: OFF
+      - light.turn_off: status_led
+      # Не даём начальному значению select включить нагрев при старте.
+      - delay: 3s
+      - globals.set:
+          id: boot_ready
+          value: 'true'
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: arduino
+
+wifi:
+  ssid: !secret towel_wifi_ssid
+  password: !secret towel_wifi_password
+  output_power: 8.5dB
+  power_save_mode: none
+  reboot_timeout: 0s
+  ap:
+    ssid: "Towel-Warmer-Fallback"
+    password: !secret towel_fallback_password
+
+web_server:
+  port: 80
+
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+  - platform: web_server
+
+mqtt:
+  id: mqtt_client
+  broker: m3.wqtt.ru
+  port: 16915
+  username: !secret towel_mqtt_username
+  password: !secret towel_mqtt_password
+  reboot_timeout: 0s
+  birth_message:
+    topic: towel-warmer/status
+    payload: "online"
+    retain: true
+  will_message:
+    topic: towel-warmer/status
+    payload: "offline"
+    retain: true
+  shutdown_message:
+    topic: towel-warmer/status
+    payload: "offline"
+    retain: true
+  on_connect:
+    then:
+      - mqtt.publish:
+          topic: towel/power/state
+          payload: !lambda 'return id(heater_power).state ? "1" : "0";'
+          retain: true
+      - mqtt.publish:
+          topic: towel/mode/state
+          payload: !lambda 'return id(heat_mode).current_option();'
+          retain: true
+  on_message:
+    - topic: towel/power/set
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "1";'
+            then:
+              # Алиса включает стандартный 8-часовой режим.
+              - if:
+                  condition:
+                    lambda: 'return id(fault_latched);'
+                  then:
+                    - logger.log:
+                        level: WARN
+                        format: "MQTT: включение отклонено — активна авария"
+                  else:
+                    - globals.set:
+                        id: timer_duration_ms
+                        value: '28800000UL'
+                    - switch.turn_on: heater_power
+                    - script.execute: heater_timer
+                    - light.turn_on:
+                        id: status_led
+                        effect: none
+                        brightness: 100%
+            else:
+              - if:
+                  condition:
+                    lambda: 'return x == "0";'
+                  then:
+                    - script.stop: heater_timer
+                    - switch.turn_off: heater_power
+                    - light.turn_off: status_led
+                  else:
+                    - logger.log:
+                        level: WARN
+                        format: "MQTT: неизвестная команда питания"
+    - topic: towel/mode/set
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "min" || x == "medium" || x == "max" || x == "normal";'
+            then:
+              - select.set:
+                  id: heat_mode
+                  option: !lambda 'return x == "normal" ? std::string("medium") : std::string(x.c_str());'
+            else:
+              - logger.log:
+                  level: WARN
+                  format: "MQTT: неизвестная команда режима"
+
+output:
+  - platform: slow_pwm
+    pin: GPIO4
+    id: ssr_pwm
+    period: 20s
+  - platform: ledc
+    pin: GPIO7
+    id: led_pwm_out
+
+light:
+  - platform: monochromatic
+    id: status_led
+    name: "Status LED"
+    output: led_pwm_out
+    internal: true
+    effects:
+      - pulse:
+          name: "Breathing"
+          transition_length: 1.5s
+          update_interval: 1.5s
+      - pulse:
+          name: "Strobe"
+          transition_length: 0.1s
+          update_interval: 0.1s
+
+one_wire:
+  - platform: gpio
+    pin: GPIO5
+
+# Аппаратно-программная защита: превышение temp_cutoff_c или 3 невалидных
+# readings подряд (NaN) при включённом нагреве гасят SSR и латчат аварию.
+# Латч снимается автоматически, когда датчик снова отдаёт валидную температуру
+# не выше temp_release_c.
+sensor:
+  - platform: dallas_temp
+    name: "Температура трубы"
+    id: temp_sensor
+    update_interval: 30s
+    on_value:
+      then:
+        - lambda: |-
+            // NaN при включённом нагреве: считаем подряд идущие ошибки.
+            if (std::isnan(x)) {
+              if (id(heater_power).state) {
+                id(ow_errors) += 1;
+                ESP_LOGW("dallas", "Dallas NaN: %d/3 подряд", id(ow_errors));
+                if (id(ow_errors) >= 3) {
+                  id(ow_errors) = 0;
+                  id(emergency_shutdown)->execute();
+                }
+              }
+              return;
+            }
+            // Валидное значение: сбрасываем счётчик ошибок.
+            id(ow_errors) = 0;
+            // Авария по перегреву.
+            if (x > id(temp_cutoff_c)) {
+              id(emergency_shutdown)->execute();
+              return;
+            }
+            // Авто-снятие латча: датчик валиден и температура не выше порога восстановления.
+            if (id(fault_latched) && x <= id(temp_release_c)) {
+              id(fault_latched) = false;
+              id(status_led)->turn_off().perform();
+              ESP_LOGI("dallas", "Авария снята: температура в норме (%.1f C), нагрев снова доступен", x);
+            }
+            // В Алису публикуем только валидные значения.
+            id(mqtt_client)->publish("towel/temp", to_string(x).c_str(), false);
+
+
+globals:
+  - id: target_power
+    type: float
+    restore_value: no
+    initial_value: '0.65'
+  - id: timer_duration_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '28800000UL'
+  - id: boot_ready
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: fault_latched
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: ow_errors
+    type: uint8_t
+    restore_value: no
+    initial_value: '0'
+  - id: temp_cutoff_c
+    type: float
+    restore_value: no
+    initial_value: '95.0f'
+  - id: temp_release_c
+    type: float
+    restore_value: no
+    initial_value: '85.0f'
+
+script:
+  - id: heater_timer
+    mode: restart
+    then:
+      - delay: !lambda 'return id(timer_duration_ms);'
+      - if:
+          condition:
+            switch.is_on: heater_power
+          then:
+            - logger.log:
+                level: INFO
+                format: "Таймер завершён — выключаю нагрев"
+            - switch.turn_off: heater_power
+
+  # Аварийное отключение: гасит SSR, останавливает таймер, латчит аварию.
+  # Срабатывает при перегреве >95 °C или при 3 NaN-чтениях подряд с включённым нагревом.
+  - id: emergency_shutdown
+    mode: single
+    then:
+      - logger.log:
+          level: ERROR
+          format: "АВАРИЯ: отключаю нагрев (защита от перегрева)"
+      - script.stop: heater_timer
+      - switch.turn_off: heater_power
+      - light.turn_on:
+          id: status_led
+          effect: Strobe
+          brightness: 100%
+      - lambda: |-
+          id(fault_latched) = true;
+          id(ow_errors) = 0;
+
+select:
+  - platform: template
+    name: "Режим нагрева"
+    id: heat_mode
+    options:
+      - "min"
+      - "medium"
+      - "max"
+    initial_option: "medium"
+    optimistic: true
+    on_value:
+      then:
+        - lambda: |-
+            if (x == "min") id(target_power) = 0.35f;
+            else if (x == "medium") id(target_power) = 0.65f;
+            else if (x == "max") id(target_power) = 1.0f;
+        - if:
+            condition:
+              lambda: 'return id(boot_ready);'
+            then:
+              - if:
+                  condition:
+                    switch.is_on: heater_power
+                  then:
+                    # При включённом нагреве меняем мощность, не трогая таймер.
+                    - output.set_level:
+                        id: ssr_pwm
+                        level: !lambda 'return id(target_power);'
+                  else:
+                    # Выбор режима при выключенном нагреве включает его на 8 часов.
+                    - if:
+                        condition:
+                          lambda: 'return id(fault_latched);'
+                        then:
+                          - logger.log:
+                              level: WARN
+                              format: "Режим выбран, но нагрев заблокирован — активна авария"
+                        else:
+                          - globals.set:
+                              id: timer_duration_ms
+                              value: '28800000UL'
+                          - switch.turn_on: heater_power
+                          - script.execute: heater_timer
+                          - light.turn_on:
+                              id: status_led
+                              effect: none
+                              brightness: 100%
+        - mqtt.publish:
+            topic: towel/mode/state
+            payload: !lambda 'return std::string(x.c_str());'
+            retain: true
+
+switch:
+  - platform: template
+    name: "Обогрев"
+    id: heater_power
+    optimistic: true
+    turn_on_action:
+      - output.set_level:
+          id: ssr_pwm
+          level: !lambda 'return id(target_power);'
+      - light.turn_on:
+          id: status_led
+          effect: none
+          brightness: 100%
+      - mqtt.publish:
+          topic: towel/power/state
+          payload: "1"
+          retain: true
+    turn_off_action:
+      - output.set_level:
+          id: ssr_pwm
+          level: 0%
+      - light.turn_off: status_led
+      - mqtt.publish:
+          topic: towel/power/state
+          payload: "0"
+          retain: true
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO6
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    name: "Кнопка"
+    id: main_button
+    filters:
+      - delayed_on: 30ms
+      - delayed_off: 30ms
+    on_multi_click:
+      # Короткое нажатие: если включено — выключить, если выключено — включить на 2 часа.
+      - timing:
+          - ON for at most 0.8s
+          - OFF for at least 50ms
+        then:
+          - if:
+              condition:
+                switch.is_on: heater_power
+              then:
+                - script.stop: heater_timer
+                - switch.turn_off: heater_power
+              else:
+                - if:
+                    condition:
+                      lambda: 'return id(fault_latched);'
+                    then:
+                      - logger.log:
+                          level: WARN
+                          format: "Кнопка: включение отклонено — активна авария"
+                    else:
+                      - globals.set:
+                          id: timer_duration_ms
+                          value: '7200000UL'
+                      - switch.turn_on: heater_power
+                      - script.execute: heater_timer
+                      - light.turn_on:
+                          id: status_led
+                          effect: Breathing
+                          brightness: 100%
+      # Долгое нажатие (от 1 секунды): включить/перевести в режим 8 часов.
+      - timing:
+          - ON for at least 1s
+        then:
+          - if:
+              condition:
+                lambda: 'return id(fault_latched);'
+              then:
+                - logger.log:
+                    level: WARN
+                    format: "Кнопка: включение отклонено — активна авария"
+              else:
+                - globals.set:
+                    id: timer_duration_ms
+                    value: '28800000UL'
+                - switch.turn_on: heater_power
+                - script.execute: heater_timer
+                - light.turn_on:
+                    id: status_led
+                    effect: none
+                    brightness: 100%
